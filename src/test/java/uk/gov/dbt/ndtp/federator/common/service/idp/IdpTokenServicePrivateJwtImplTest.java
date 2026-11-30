@@ -332,55 +332,6 @@ class IdpTokenServicePrivateJwtImplTest {
         }
     }
 
-    private long assertionLifetimeSecondsFor(Properties props) throws Exception {
-        try (MockedStatic<RedisUtil> redisMock = mockStatic(RedisUtil.class)) {
-            RedisUtil redisInstance = mock(RedisUtil.class);
-            redisMock.when(RedisUtil::getInstance).thenReturn(redisInstance);
-            when(redisInstance.getValue(anyString(), eq(String.class), eq(true))).thenReturn(null);
-
-            HttpResponse<String> httpResponse = mock(HttpResponse.class);
-            when(httpResponse.statusCode()).thenReturn(200);
-            when(httpResponse.body()).thenReturn("{\"access_token\":\"tok\",\"expires_in\":60}");
-
-            java.util.concurrent.atomic.AtomicReference<String> capturedBody =
-                    new java.util.concurrent.atomic.AtomicReference<>();
-            when(mockHttpClient.send(any(HttpRequest.class), any())).thenAnswer(invocation -> {
-                capturedBody.set(extractBodyPublisherString(invocation.getArgument(0)));
-                return httpResponse;
-            });
-
-            buildService(props).fetchToken(null);
-
-            SignedJWT jwt = SignedJWT.parse(extractFormValue(capturedBody.get(), "client_assertion"));
-            return (jwt.getJWTClaimsSet().getExpirationTime().getTime()
-                            - jwt.getJWTClaimsSet().getIssueTime().getTime())
-                    / 1000;
-        }
-    }
-
-    @Test
-    void clientAssertion_expiryDefaultsTo300Seconds_whenPropertyNotSet() throws Exception {
-        assertEquals(300L, assertionLifetimeSecondsFor(basePrivateJwtProperties()));
-    }
-
-    @Test
-    void clientAssertion_expiryUsesConfiguredLifetime() throws Exception {
-        Properties props = basePrivateJwtProperties();
-        props.setProperty("idp.auth.assertion.lifetime.seconds", "120");
-
-        assertEquals(120L, assertionLifetimeSecondsFor(props));
-    }
-
-    @Test
-    void clientAssertion_expiryFallsBackTo300Seconds_whenPropertyInvalid() throws Exception {
-        for (String invalid : new String[] {"abc", "0", "-5", "", "${IDP_AUTH_ASSERTION_LIFETIME_SECONDS}"}) {
-            Properties props = basePrivateJwtProperties();
-            props.setProperty("idp.auth.assertion.lifetime.seconds", invalid);
-
-            assertEquals(300L, assertionLifetimeSecondsFor(props), "value: '" + invalid + "'");
-        }
-    }
-
     @Test
     void fetchToken_throws_whenKeycloakReturnsNon200() throws Exception {
         try (MockedStatic<RedisUtil> redisMock = mockStatic(RedisUtil.class)) {

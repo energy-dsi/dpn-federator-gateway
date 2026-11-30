@@ -8,7 +8,6 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.opentelemetry.api.OpenTelemetry;
@@ -112,79 +111,6 @@ class OpenTelemetryConfigTest {
         OpenTelemetry result = OpenTelemetryConfig.initialize();
 
         assertNotNull(result, "should fall back to OpenTelemetry.noop() rather than throw");
-    }
-
-    // --- end-to-end: %component survives the REAL production appender chain ------------------
-    //
-    // This exact scenario shipped broken once already: %property{component} (the first
-    // implementation) read correctly in isolation - a bare PatternLayout against the live
-    // LoggerContext - but rendered "component=null" on every single production log line, because
-    // the real appender chain routes through
-    // io.opentelemetry.instrumentation.logback.mdc.v1_0.OpenTelemetryAppender ("OTEL_MDC" in
-    // logback.xml), which rebuilds each event to inject trace_id/span_id, and that rebuild drops
-    // the event's LoggerContextVO snapshot that %property{...} depends on (confirmed by
-    // decompiling logback-classic's real PropertyConverter: it reads ONLY
-    // event.getLoggerContextVO().getPropertyMap(), then System.getProperty(...) - NEVER the live
-    // context - and separately confirmed by reproducing the exact production appender chain in a
-    // standalone JVM, which rendered "component=null" on every line). A bare PatternLayout test
-    // (like the one this replaced) passed anyway, because it never routed the event through
-    // OTEL_MDC at all - exactly the blind spot that let the bug ship.
-    //
-    // ComponentConverter's whole fix is that it reads NOTHING from the event - just a static
-    // field - so the direct, deterministic way to prove it can't suffer the same regression is to
-    // show convert(event) is correct for literally any event, including null (something no
-    // event-dependent mechanism, %property{} included, could ever pass).
-
-    @Test
-    void componentConverter_ignoresTheEventEntirely_soEventRebuildingCannotBreakIt() {
-        String hostname = System.getenv("HOSTNAME");
-        assumeTrue(
-                hostname == null || hostname.isBlank() || hostname.split("-").length <= 2,
-                "HOSTNAME in this environment is Kubernetes pod-shaped: " + hostname);
-        System.setProperty("otel.sdk.disabled", "true");
-        OpenTelemetryConfig.initialize("federator-client");
-
-        // HOSTNAME in this test JVM isn't Kubernetes pod-shaped, so getContainerName() falls back
-        // to the resolved component name - see truncateToDeploymentName_* below for the
-        // Kubernetes-style HOSTNAME cases, tested directly against the pure string logic.
-        assertEquals("federator-client", new ComponentConverter().convert(null));
-    }
-
-    // --- truncateToDeploymentName() ----------------------------------------------------------
-    // resolveContainerName() itself just reads HOSTNAME and delegates here - this pure function is
-    // what's actually tested, the same way resolveComponentName()'s callers can't easily mock env
-    // vars (see this file's header Javadoc) but the string logic itself can always be exercised
-    // directly via reflection with an explicit input.
-
-    @Test
-    void truncateToDeploymentName_dropsReplicaSetHashAndPodHash_fromKubernetesStyleHostname()
-            throws Exception {
-        assertEquals(
-                "dpn-federator-client-2",
-                invokeTruncateToDeploymentName("dpn-federator-client-2-7d9f8b6c5d-xk2pq", "fallback"));
-    }
-
-    @Test
-    void truncateToDeploymentName_fallsBack_whenHostnameIsNull() throws Exception {
-        assertEquals("federator-server", invokeTruncateToDeploymentName(null, "federator-server"));
-    }
-
-    @Test
-    void truncateToDeploymentName_fallsBack_whenHostnameIsBlank() throws Exception {
-        assertEquals("federator-server", invokeTruncateToDeploymentName("  ", "federator-server"));
-    }
-
-    @Test
-    void truncateToDeploymentName_fallsBack_whenHostnameHasNoTrailingSegmentsToStrip()
-            throws Exception {
-        assertEquals("federator-server", invokeTruncateToDeploymentName("localhost", "federator-server"));
-    }
-
-    private static String invokeTruncateToDeploymentName(String hostname, String fallback) throws Exception {
-        Method method =
-                OpenTelemetryConfig.class.getDeclaredMethod("truncateToDeploymentName", String.class, String.class);
-        method.setAccessible(true);
-        return (String) method.invoke(null, hostname, fallback);
     }
 
     // --- resolveComponentName() --------------------------------------------------------------

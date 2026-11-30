@@ -92,7 +92,6 @@ public class ClientGRPCFileExchangeJob implements Job {
         try (Scope scope = span.makeCurrent();
                 GRPCFileClient grpcClient =
                         new GRPCFileClient(request.getConnectionProperties(), prefixSupplier.get())) {
-            grpcClient.setProductName(request.getProductName());
             long offset = offsetProvider.applyAsLong(grpcClient.getRedisPrefix(), topic);
             log.info("offset:{} , topic:{}", offset, topic);
             // The client's stored (Redis) offset always decides what is sent: a cleared cache

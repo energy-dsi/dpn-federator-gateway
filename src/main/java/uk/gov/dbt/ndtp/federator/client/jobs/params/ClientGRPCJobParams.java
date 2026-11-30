@@ -1,6 +1,5 @@
 package uk.gov.dbt.ndtp.federator.client.jobs.params;
 
-import java.util.Objects;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -15,9 +14,6 @@ public class ClientGRPCJobParams extends JobParams {
 
     private String topic;
 
-    /** Product name from the management node; the metrics fall back to it when the data names no product. */
-    private String productName;
-
     public ClientGRPCJobParams(String topic, ConnectionProperties config, String managementNodeId) {
         super();
         this.topic = topic;
@@ -30,18 +26,14 @@ public class ClientGRPCJobParams extends JobParams {
         return getJobName() + "-" + topic;
     }
 
-    /**
-     * Includes the product name: the scheduler re-registers a recurring job only when its params are not equal,
-     * so a product renamed in the management node must make the params differ or the metrics keep the old name.
-     */
     @Override
     public boolean equals(Object o) {
-        return super.equals(o) && Objects.equals(productName, ((ClientGRPCJobParams) o).productName);
+        return super.equals(o);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), productName);
+        return super.hashCode();
     }
 
     @Override

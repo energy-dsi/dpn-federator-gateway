@@ -1,6 +1,5 @@
 package uk.gov.dbt.ndtp.federator.common.service.kafka;
 
-import io.opentelemetry.api.common.Attributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -22,8 +21,6 @@ import uk.gov.dbt.ndtp.federator.server.conductor.RdfMessageConductor;
 import uk.gov.dbt.ndtp.federator.server.consumer.ClientTopicOffsets;
 import uk.gov.dbt.ndtp.federator.server.grpc.GRPCContextKeys;
 import uk.gov.dbt.ndtp.federator.server.interfaces.StreamObservable;
-import uk.gov.dbt.ndtp.federator.server.metrics.MeteredTopicStream;
-import uk.gov.dbt.ndtp.federator.server.metrics.ProducerMetricLabels;
 import uk.gov.dbt.ndtp.grpc.KafkaByteBatch;
 import uk.gov.dbt.ndtp.grpc.TopicRequest;
 
@@ -55,12 +52,11 @@ public class KafkaStreamService extends CloseableFederatorStreamService<TopicReq
         List<AttributesDTO> filterAttributes = getFilterAttributesForConsumer(consumerId, topic, producerConfigDTO);
         ClientTopicOffsets topicData = new ClientTopicOffsets(consumerId, topic, offset, request.getForceReset());
         MessageConductor messageConductor =
-                new RdfMessageConductor(topicData, meteredStream, filterAttributes, this.sharedHeaders);
+                new RdfMessageConductor(topicData, streamObservable, filterAttributes, this.sharedHeaders);
         messageConductors.add(messageConductor);
 
         List<Future<?>> futures = new ArrayList<>();
         futures.add(executorService.submit(messageConductor::processMessages));
-        meteredStream.streamStarted();
 
         try {
             LOGGER.info(
@@ -78,7 +74,6 @@ public class KafkaStreamService extends CloseableFederatorStreamService<TopicReq
                     topicData.getOffset());
         } finally {
             messageConductors.remove(messageConductor);
-            meteredStream.streamEnded();
         }
 
         streamObservable.onCompleted();

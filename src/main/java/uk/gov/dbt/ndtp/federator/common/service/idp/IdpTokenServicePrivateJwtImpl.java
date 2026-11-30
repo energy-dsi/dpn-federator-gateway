@@ -75,11 +75,6 @@ import uk.gov.dbt.ndtp.federator.exceptions.FederatorTokenException;
  * idp.jwt.algorithm     = RS256
  * </pre>
  *
- * <h2>Optional properties</h2>
- * <pre>
- * idp.auth.assertion.lifetime.seconds = 300                ← JWT assertion lifetime, default 300
- * </pre>
- *
  * <p>Removed vs previous version: {@code idp.signed.cert.path} and {@code idp.jwt.key.id}
  * are no longer needed.</p>
  */
@@ -95,15 +90,12 @@ public class IdpTokenServicePrivateJwtImpl extends AbstractIdpTokenService {
     private static final String CLIENT_ASSERTION_TYPE = "client_assertion_type";
     private static final String CLIENT_ASSERTION      = "client_assertion";
 
-    /** Property overriding the JWT assertion lifetime (seconds). */
-    private static final String ASSERTION_LIFETIME_PROPERTY = "idp.auth.assertion.lifetime.seconds";
-    /** Default JWT assertion lifetime in seconds. Keycloak rejects replays via jti uniqueness cache. */
-    private static final long DEFAULT_ASSERTION_LIFETIME_SECONDS = 300L;
+    /** JWT assertion lifetime in seconds. Keycloak rejects replays via jti uniqueness cache. */
+    private static final int ASSERTION_LIFETIME_SECONDS = 60;
 
     private final String       idpTokenUrl;
     private final String       idpClientId;
     private final JWSAlgorithm jwsAlgorithm;
-    private final long         assertionLifetimeSeconds;
 
     /**
      * Properties retained so that {@link #buildClientAssertion()} can reload the keystore
@@ -121,32 +113,12 @@ public class IdpTokenServicePrivateJwtImpl extends AbstractIdpTokenService {
         this.idpClientId  = properties.getProperty("idp.client.id");
         this.jwsAlgorithm = resolveAlgorithm(properties.getProperty("idp.jwt.algorithm", "RS256"));
         this.keystoreProperties = properties;
-        this.assertionLifetimeSeconds = resolveAssertionLifetime(properties.getProperty(ASSERTION_LIFETIME_PROPERTY));
 
         validateRequiredConfig();
         log.info(
-                "IdpTokenServicePrivateJwtImpl initialised. tokenUrl='{}', clientId='{}', algorithm='{}',"
-                        + " assertionLifetimeSeconds={}."
+                "IdpTokenServicePrivateJwtImpl initialised. tokenUrl='{}', clientId='{}', algorithm='{}'."
                         + " Keystore will be read on each token request to pick up rotated certificates.",
-                idpTokenUrl, idpClientId, jwsAlgorithm, assertionLifetimeSeconds);
-    }
-
-    private static long resolveAssertionLifetime(String raw) {
-        if (StringUtils.isBlank(raw)) {
-            return DEFAULT_ASSERTION_LIFETIME_SECONDS;
-        }
-        try {
-            long seconds = Long.parseLong(raw.trim());
-            if (seconds > 0) {
-                return seconds;
-            }
-        } catch (NumberFormatException ignored) {
-            // fall through to the default below
-        }
-        log.warn(
-                "Invalid value '{}' for {} - must be a positive integer. Using default {}s.",
-                raw, ASSERTION_LIFETIME_PROPERTY, DEFAULT_ASSERTION_LIFETIME_SECONDS);
-        return DEFAULT_ASSERTION_LIFETIME_SECONDS;
+                idpTokenUrl, idpClientId, jwsAlgorithm);
     }
 
     // -----------------------------------------------------------------------
@@ -247,7 +219,7 @@ public class IdpTokenServicePrivateJwtImpl extends AbstractIdpTokenService {
                     .audience(idpTokenUrl)
                     .jwtID(UUID.randomUUID().toString())
                     .issueTime(Date.from(now))
-                    .expirationTime(Date.from(now.plusSeconds(assertionLifetimeSeconds)))
+                    .expirationTime(Date.from(now.plusSeconds(ASSERTION_LIFETIME_SECONDS)))
                     .build();
 
             JWSHeader header = new JWSHeader.Builder(jwsAlgorithm)

@@ -45,8 +45,6 @@ import org.apache.kafka.common.utils.Bytes;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import uk.gov.dbt.ndtp.federator.client.connection.ConnectionProperties;
-import io.opentelemetry.api.common.Attributes;
-import uk.gov.dbt.ndtp.federator.common.telemetry.FederatorMetrics;
 import uk.gov.dbt.ndtp.federator.common.checksum.ChecksumMismatchAction;          // NEW
 import uk.gov.dbt.ndtp.federator.common.checksum.ChecksumValidationException;      // NEW
 import uk.gov.dbt.ndtp.federator.common.checksum.ChecksumValidationReporter;       // NEW
@@ -80,10 +78,6 @@ import java.util.Objects;
  */
 @SuppressWarnings("all")
 public class GRPCTopicClient extends GRPCAbstractClient {
-
-    /** Product name from the management node, used as the metrics product when messages carry none. */
-    @lombok.Setter
-    private String productName;
 
     private static final Logger LOGGER = LoggerFactory.getLogger("GRPClient");
     private static final String CLIENT_IDLE_TIMEOUT = "client.idleTimeout.secs";
@@ -252,8 +246,6 @@ public class GRPCTopicClient extends GRPCAbstractClient {
 
         ExecutorService threadExecutor = null;
         CancellableContext context = null;
-        // Set once the first batch reveals org/product; used to balance the active-stream gauge.
-        Attributes streamMetricAttrs = null;
         try {
             threadExecutor = Executors.newSingleThreadExecutor();
             context = Context.current().withCancellation();
@@ -353,11 +345,6 @@ public class GRPCTopicClient extends GRPCAbstractClient {
                 String schemaName  = schemaFromMetadata;   // null if header absent
                 String productName = productFromMetadata;  // null if header absent
 
-                if (streamMetricAttrs == null) {
-                    streamMetricAttrs = FederatorMetrics.attributes(orgName, productName != null ? productName : this.productName);
-                    FederatorMetrics.topicStreamStarted(streamMetricAttrs);
-                }
-
                 if (!pass) {
                     ChecksumValidationException ex = new ChecksumValidationException(
                             batch.getTopic(), batch.getOffset(), expected, actual);
@@ -365,11 +352,6 @@ public class GRPCTopicClient extends GRPCAbstractClient {
                     switch (mismatchAction) {
                         case SKIP -> {
                             LOGGER.warn(ChecksumValidationReporter.stream(
-                                    batch.getTopic(), batch.getOffset(),
-                                    inBytes, -1, expected, actual, ex,
-                                    orgName, schemaName, productName));
-                            // ── LAW/Log Analytics single-line companion (see ChecksumValidationReporter) ──
-                            LOGGER.warn(ChecksumValidationReporter.streamSummary(
                                     batch.getTopic(), batch.getOffset(),
                                     inBytes, -1, expected, actual, ex,
                                     orgName, schemaName, productName));
@@ -382,22 +364,12 @@ public class GRPCTopicClient extends GRPCAbstractClient {
                                     batch.getTopic(), batch.getOffset(),
                                     inBytes, -1, expected, actual, ex,
                                     orgName, schemaName, productName));
-                            // ── LAW/Log Analytics single-line companion (see ChecksumValidationReporter) ──
-                            LOGGER.error(ChecksumValidationReporter.streamSummary(
-                                    batch.getTopic(), batch.getOffset(),
-                                    inBytes, -1, expected, actual, ex,
-                                    orgName, schemaName, productName));
                             throw new ClientGRPCJobException(
                                     "Checksum ABORT on topic=" + batch.getTopic()
                                     + " offset=" + batch.getOffset(), ex);
                         }
                         case LOG_ONLY -> {
                             LOGGER.error(ChecksumValidationReporter.stream(
-                                    batch.getTopic(), batch.getOffset(),
-                                    inBytes, inBytes, expected, actual, ex,
-                                    orgName, schemaName, productName));
-                            // ── LAW/Log Analytics single-line companion (see ChecksumValidationReporter) ──
-                            LOGGER.error(ChecksumValidationReporter.streamSummary(
                                     batch.getTopic(), batch.getOffset(),
                                     inBytes, inBytes, expected, actual, ex,
                                     orgName, schemaName, productName));
@@ -408,16 +380,10 @@ public class GRPCTopicClient extends GRPCAbstractClient {
                             batch.getTopic(), batch.getOffset(),
                             inBytes, inBytes, expected, actual, null,
                             orgName, schemaName, productName));
-                    // ── LAW/Log Analytics single-line companion (see ChecksumValidationReporter) ──
-                    LOGGER.info(ChecksumValidationReporter.streamSummary(
-                            batch.getTopic(), batch.getOffset(),
-                            inBytes, inBytes, expected, actual, null,
-                            orgName, schemaName, productName));
                 }
                 // ─────────────────────────────────────────────────────────────────────
 
                 sendMessage(sink, batch);
-                FederatorMetrics.topicMessageReceived(FederatorMetrics.attributes(orgName, productName != null ? productName : this.productName));
 
                 // The persisted offset here is read when a new job starts.
                 // Store the next offset to be read to avoid record overlaps.
@@ -428,9 +394,6 @@ public class GRPCTopicClient extends GRPCAbstractClient {
         } catch (Exception e) {
             throw new ClientGRPCJobException("Error encountered whilst consuming topic", e);
         } finally {
-            if (streamMetricAttrs != null) {
-                FederatorMetrics.topicStreamEnded(streamMetricAttrs);
-            }
             if (context != null) {
                 context.cancel(null);
             }
