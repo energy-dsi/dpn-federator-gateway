@@ -1,6 +1,5 @@
 package uk.gov.dbt.ndtp.federator.common.service.file;
 
-import io.opentelemetry.api.common.Attributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -16,8 +15,6 @@ import uk.gov.dbt.ndtp.federator.server.conductor.MessageConductor;
 import uk.gov.dbt.ndtp.federator.server.consumer.ClientTopicOffsets;
 import uk.gov.dbt.ndtp.federator.server.grpc.GRPCContextKeys;
 import uk.gov.dbt.ndtp.federator.server.interfaces.StreamObservable;
-import uk.gov.dbt.ndtp.federator.server.metrics.MeteredFileStream;
-import uk.gov.dbt.ndtp.federator.server.metrics.ProducerMetricLabels;
 import uk.gov.dbt.ndtp.grpc.FileStreamEvent;
 import uk.gov.dbt.ndtp.grpc.FileStreamRequest;
 
@@ -62,6 +59,6 @@ public class FileStreamService extends CloseableFederatorStreamService<FileStrea
             messageConductors.remove(messageConductor);
         }
 
-        meteredStream.onCompleted();
+        streamObservable.onCompleted();
     }
 }

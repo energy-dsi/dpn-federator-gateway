@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import uk.gov.dbt.ndtp.federator.common.utils.PropertyUtil;
 import uk.gov.dbt.ndtp.federator.common.utils.RedisUtil;
 import uk.gov.dbt.ndtp.federator.exceptions.FederatorTokenException;
@@ -164,7 +165,15 @@ public class IdpTokenServiceClientSecretImpl extends AbstractIdpTokenService {
     private String getTokenFromCacheOrNull(String managementNodeId) {
         String redisKey = getRedisKey(managementNodeId);
         try {
-            return RedisUtil.getInstance().getValue(redisKey, String.class, true);
+            String cachedToken = RedisUtil.getInstance().getValue(redisKey, String.class, true);
+            if (cachedToken != null) {
+                if (StringUtils.isBlank(managementNodeId)) {
+                    log.debug("Using cached access token from Redis for default management node");
+                } else {
+                    log.debug("Using cached access token from Redis for management node {}", managementNodeId);
+                }
+            }
+            return cachedToken;
         } catch (Exception e) {
             log.warn(
                     "Redis token cache unavailable (falling back to fetching a fresh token every time): {}",

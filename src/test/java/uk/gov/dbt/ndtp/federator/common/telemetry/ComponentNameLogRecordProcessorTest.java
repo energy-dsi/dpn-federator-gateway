@@ -45,10 +45,11 @@ class ComponentNameLogRecordProcessorTest {
 
     @Test
     void onEmit_overwritesAnyExistingComponentNameAttribute() {
-        // Any log call site could in principle set its own component.name key/value pair - this
-        // processor runs afterwards and unconditionally re-stamps the Deployment-name value
-        // instead, so such a call-site value would never actually reach an exported record. We
-        // assert the processor doesn't skip records that already carry the attribute.
+        // Mirrors the HeartbeatService case, which already sets component.name itself via
+        // addKeyValue - this processor runs afterwards and re-stamps the SDK-resolved value.
+        // Both are always derived from the same OTEL_SERVICE_NAME, so this is a same-value
+        // overwrite in practice, but we assert the processor doesn't skip records that already
+        // carry the attribute.
         ComponentNameLogRecordProcessor processor = new ComponentNameLogRecordProcessor("federator-client");
         ReadWriteLogRecord logRecord = mock(ReadWriteLogRecord.class);
 

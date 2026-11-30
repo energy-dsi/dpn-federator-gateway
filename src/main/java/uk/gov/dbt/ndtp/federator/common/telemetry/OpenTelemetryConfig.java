@@ -58,50 +58,6 @@ public final class OpenTelemetryConfig {
     private static final Logger LOGGER = LoggerFactory.getLogger(OpenTelemetryConfig.class);
     private static volatile OpenTelemetry openTelemetry;
 
-    /**
-     * Backs {@link #getComponentName()}, which {@link ComponentConverter} reads for the CONSOLE
-     * appender's {@code %component} pattern token. A plain static field - NOT a Logback
-     * {@code LoggerContext} property (the previous approach via {@code %property{component}}) -
-     * because that mechanism turned out to be silently broken for this specific appender chain:
-     * {@code io.opentelemetry.instrumentation.logback.mdc.v1_0.OpenTelemetryAppender} ("OTEL_MDC"
-     * in logback.xml) rebuilds each event to inject trace_id/span_id before forwarding it
-     * downstream, and that rebuild drops the event's {@code LoggerContextVO} snapshot -
-     * {@code %property{...}} reads ONLY from that per-event snapshot (falling back to a JVM
-     * system property, never to the live, current LoggerContext), so every event that passed
-     * through OTEL_MDC rendered "null" regardless of what {@code putProperty(...)} had set.
-     * Verified directly: decompiling logback-classic's real {@code PropertyConverter} confirms it
-     * never calls {@code context.getProperty(...)}, only
-     * {@code event.getLoggerContextVO().getPropertyMap()} then {@code System.getProperty(...)};
-     * reproducing the exact production appender chain locally reproduced "component=null" on
-     * every line, and removing OTEL_MDC from the chain (or switching to this field + converter,
-     * with OTEL_MDC left in) both independently fixed it. A plain static field has no such
-     * per-event snapshot to go stale - {@link ComponentConverter} reads it fresh, every time,
-     * regardless of which appender(s) touched the event first.
-     */
-    private static volatile String componentName = "unknown";
-
-    /**
-     * Backs {@link #getContainerName()}, which {@link ComponentConverter} reads for the CONSOLE
-     * appender's {@code %component} token (rendered as {@code component.name=...}) - this is the
-     * Kubernetes Deployment name (e.g. "dpn-federator-client-2"), NOT the OTel service name
-     * ("federator-client"/"federator-server") {@link #componentName} holds. This is ALSO the value
-     * {@link ComponentNameLogRecordProcessor} stamps as the OTLP "component.name" attribute
-     * (visible as log.component in OpenSearch) - kept the same value deliberately, so LAW's
-     * component.name and OpenSearch's log.component filter agree, rather than LAW showing the
-     * per-instance Deployment name while OpenSearch's dropdown showed only the shared
-     * "federator-server"/"federator-client" service name. {@link #componentName} remains the
-     * fallback for both. {@link HeartbeatService} no longer sets its own "component.name"
-     * key/value pair - {@link ComponentNameLogRecordProcessor} unconditionally re-stamps every
-     * record anyway, so that write never reached an exported record and was removed rather than
-     * kept as dead code. Resolved by truncating the HOSTNAME
-     * env var (which Kubernetes always sets to the pod's name for a Deployment-managed pod, e.g.
-     * "dpn-federator-client-2-7d9f8b6c5d-xk2pq") down to the fixed Deployment-name prefix, by
-     * dropping its trailing ReplicaSet-hash and pod-hash segments - see
-     * {@link #resolveContainerName(String)}. Falls back to {@link #componentName} so local/dev
-     * runs and tests without a Kubernetes-shaped HOSTNAME still render something sensible.
-     */
-    private static volatile String containerName = "unknown";
-
     static {
         // DSI EDIT (collector-down noise suppression): the OTel SDK's own exporters log via
         // java.util.logging (JUL), NOT SLF4J/Logback - completely separate from our own logging
@@ -121,28 +77,7 @@ public final class OpenTelemetryConfig {
 
     private OpenTelemetryConfig() {}
 
-    /**
-     * Equivalent to {@link #initialize(String)} with no known component name - falls back
-     * entirely to {@link #resolveComponentName()}'s env/sysprop-based guessing.
-     */
     public static synchronized OpenTelemetry initialize() {
-        return initialize(null);
-    }
-
-    /**
-     * @param knownComponentName the caller's own authoritative name for this JVM - e.g.
-     *     FederatorServer/FederatorClient pass the exact same literal ("federator-server" /
-     *     "federator-client") they already hardcode one line below for
-     *     {@code HeartbeatService.start(...)}. Used in preference to
-     *     {@link #resolveComponentName()}'s env/sysprop guessing whenever it's a real value -
-     *     that guessing depends on OTEL_SERVICE_NAME/OTEL_RESOURCE_ATTRIBUTES being set correctly
-     *     in every environment's Helm values, which is exactly the kind of thing that silently
-     *     breaks (e.g. a misconfigured chart stringifying a nil value to the literal text
-     *     "null"); the caller's own hardcoded literal can't be wrong the same way. Pass null to
-     *     fall back to the old env/sysprop-only resolution (e.g. from a context with no single
-     *     fixed component name of its own).
-     */
-    public static synchronized OpenTelemetry initialize(String knownComponentName) {
         if (openTelemetry != null) {
             return openTelemetry;
         }
@@ -151,16 +86,9 @@ public final class OpenTelemetryConfig {
         // autoconfigure runs, so federator works correctly under either naming convention.
         applyLegacyEnvVarCompatibility();
 
-        // DSI EDIT (component in console logs): resolved and published to the static field
-        // ComponentConverter reads (see its Javadoc and componentName's for why NOT a Logback
-        // LoggerContext property) - BEFORE the try block below, so stdout logging gets the right
-        // "component" regardless of whether OTLP export itself succeeds or falls back to noop.
-        String resolvedComponentName = isUsable(knownComponentName) ? knownComponentName : resolveComponentName();
-        componentName = resolvedComponentName;
-        containerName = resolveContainerName(resolvedComponentName);
-
         boolean exportingViaOtlp = false;
         try {
+            String componentName = resolveComponentName();
             // DSI EDIT (OTLP truststore): trust the OTel Collector's HTTPS OTLP receiver using
             // the same JKS truststore Kafka already trusts brokers with (OTEL_EXPORTER_OTLP_*
             // truststore env vars), rather than the OTel autoconfigure SDK's own PEM-only
@@ -178,15 +106,9 @@ public final class OpenTelemetryConfig {
                     // log record so Data Prepper's existing component.name -> log.component
                     // mapping (already proven by the Python pipeline's logs) also fires for
                     // federator-server/federator-client - without editing every log call site.
-                    // Uses containerName (the Deployment name, e.g. "dpn-federator-server-2"), NOT
-                    // resolvedComponentName ("federator-server"), so OpenSearch's log.component
-                    // filter shows the same value as LAW's component.name field, consistent with
-                    // how every other DPN pipeline component is named in that same dropdown (e.g.
-                    // "consumer-file-extractor", "producer-topic-adaptor-bp-natural-gas") - one
-                    // entry per deployed instance, not one shared entry per service type.
                     .addLogRecordProcessorCustomizer((delegate, config) ->
                             LogRecordProcessor.composite(
-                                    new ComponentNameLogRecordProcessor(containerName), delegate))
+                                    new ComponentNameLogRecordProcessor(componentName), delegate))
                     .addSpanExporterCustomizer((exporter, config) -> {
                         SpanExporter result = truststore == null ? exporter : truststore.customizeSpanExporter(exporter);
                         return oauth == null ? result : oauth.customizeSpanExporter(result);
@@ -218,10 +140,10 @@ public final class OpenTelemetryConfig {
         // ensures "service going down" is always logged at CRITICAL, regardless of cause. This
         // log line itself does NOT require the Collector to be reachable - it goes through the
         // same in-process OtelJsonLayout console path that works independent of OTLP export.
-        // Reuses the SAME resolvedComponentName resolved above (so it can't independently
-        // re-derive a broken/placeholder value the way a second env-var read could).
+        String serviceName = System.getProperty("otel.service.name", System.getenv("OTEL_SERVICE_NAME"));
+        String displayName = serviceName != null ? serviceName : "federator";
         Runtime.getRuntime().addShutdownHook(new Thread(() ->
-                CriticalLogUtil.logCritical(LOGGER, resolvedComponentName + " process is shutting down")));
+                CriticalLogUtil.logCritical(LOGGER, displayName + " process is shutting down")));
 
         if (exportingViaOtlp) {
             LOGGER.info("OpenTelemetry SDK initialised; exporting via OTLP per OTEL_* environment variables");
@@ -265,21 +187,20 @@ public final class OpenTelemetryConfig {
     }
 
     /**
-     * Resolves this JVM's component name - "federator-server" or "federator-client" - using the
-     * same precedence OtelJsonLayout.resolveServiceName() uses for the resource's service.name:
-     * otel.service.name (sys prop) -> OTEL_SERVICE_NAME (env) -> service.name in
-     * OTEL_RESOURCE_ATTRIBUTES -> "dpn-federator-gateway". Used both as the "component" shown in
-     * every stdout/Log Analytics log line (see {@link #componentName} and {@link ComponentConverter})
-     * and as {@link ComponentNameLogRecordProcessor}'s fallback "component.name" OTLP attribute, for
-     * the rare record with no instrumentation-scope (logger) name of its own.
+     * Resolves the component name to stamp onto every log record, using the same precedence
+     * OtelJsonLayout.resolveServiceName() uses for the resource's service.name: otel.service.name
+     * (sys prop) -> OTEL_SERVICE_NAME (env) -> service.name in OTEL_RESOURCE_ATTRIBUTES ->
+     * "dpn-federator-gateway". Kept identical to service.name deliberately: federator-server and
+     * federator-client are each a single OTel resource with no finer-grained sub-components (unlike
+     * the Python pipeline's per-stage components), so component.name == service.name here.
      */
     private static String resolveComponentName() {
         String fromSysProp = System.getProperty("otel.service.name");
-        if (isUsable(fromSysProp)) {
+        if (fromSysProp != null && !fromSysProp.isBlank()) {
             return fromSysProp;
         }
         String fromEnv = System.getenv("OTEL_SERVICE_NAME");
-        if (isUsable(fromEnv)) {
+        if (fromEnv != null && !fromEnv.isBlank()) {
             return fromEnv;
         }
         String raw = System.getProperty("otel.resource.attributes");
@@ -290,75 +211,11 @@ public final class OpenTelemetryConfig {
             for (String pair : raw.split(",")) {
                 int eq = pair.indexOf('=');
                 if (eq > 0 && "service.name".equals(pair.substring(0, eq).trim())) {
-                    String fromResourceAttrs = pair.substring(eq + 1).trim();
-                    if (isUsable(fromResourceAttrs)) {
-                        return fromResourceAttrs;
-                    }
+                    return pair.substring(eq + 1).trim();
                 }
             }
         }
         return "dpn-federator-gateway";
-    }
-
-    /**
-     * Resolves the fixed Kubernetes Deployment-name part of this pod's HOSTNAME (e.g. HOSTNAME
-     * "dpn-federator-client-2-7d9f8b6c5d-xk2pq" -> "dpn-federator-client-2"), by dropping its
-     * trailing two hyphen-separated segments - the ReplicaSet-hash and pod-hash Kubernetes always
-     * appends to a Deployment-managed pod's generated name - so the rendered value stays the same
-     * stable string across that pod's restarts/rollouts instead of changing on every one. Falls
-     * back to {@code fallbackComponentName} when HOSTNAME is unset/blank/the literal "null", or
-     * doesn't have at least two trailing segments to strip (e.g. local runs, tests, or a HOSTNAME
-     * that isn't Kubernetes-generated).
-     */
-    private static String resolveContainerName(String fallbackComponentName) {
-        return truncateToDeploymentName(System.getenv("HOSTNAME"), fallbackComponentName);
-    }
-
-    /**
-     * Pure string logic behind {@link #resolveContainerName(String)}, split out so it's testable
-     * without needing to mock/set the HOSTNAME env var. Drops {@code hostname}'s trailing two
-     * hyphen-separated segments (the ReplicaSet-hash and pod-hash Kubernetes appends to a
-     * Deployment-managed pod's generated name) and returns {@code fallback} when {@code hostname}
-     * is unusable or doesn't have at least two trailing segments to strip.
-     */
-    private static String truncateToDeploymentName(String hostname, String fallback) {
-        if (!isUsable(hostname)) {
-            return fallback;
-        }
-        String[] segments = hostname.split("-");
-        if (segments.length <= 2) {
-            return fallback;
-        }
-        return String.join("-", java.util.Arrays.copyOfRange(segments, 0, segments.length - 2));
-    }
-
-    /**
-     * True for a real, non-placeholder value - rejects null/blank AND the literal (case
-     * insensitive) text "null", which is what a nil Helm value becomes when it is piped through
-     * {@code toJson}/similar stringification into an env var or system property, rather than
-     * being left genuinely unset. Without this check, resolveComponentName() would happily
-     * return that literal text and stamp every log line's "component" as "null".
-     */
-    private static boolean isUsable(String value) {
-        return value != null && !value.isBlank() && !"null".equalsIgnoreCase(value.trim());
-    }
-
-    /**
-     * The component name {@link ComponentConverter} renders for logback.xml's CONSOLE appender
-     * {@code %component} pattern token - see {@link #componentName}'s Javadoc for why this is a
-     * plain static field rather than a Logback {@code LoggerContext} property.
-     */
-    static String getComponentName() {
-        return componentName;
-    }
-
-    /**
-     * The container name {@link ComponentConverter} renders for logback.xml's CONSOLE appender
-     * {@code %component} pattern token (shown as {@code component.name=...}) - see {@link
-     * #containerName}'s Javadoc for how this differs from {@link #getComponentName()}.
-     */
-    static String getContainerName() {
-        return containerName;
     }
 
     public static OpenTelemetry get() {

@@ -13,9 +13,6 @@ import static java.nio.file.Paths.get;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 
-import io.opentelemetry.api.common.AttributeKey;
-import io.opentelemetry.api.common.Attributes;
-import io.opentelemetry.api.trace.Span;
 import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -33,7 +30,6 @@ import uk.gov.dbt.ndtp.federator.client.storage.impl.GCPReceivedFileStorage;
 import uk.gov.dbt.ndtp.federator.client.storage.impl.S3ReceivedFileStorage;
 import uk.gov.dbt.ndtp.federator.common.checksum.ChecksumValidationReporter; // NEW
 import uk.gov.dbt.ndtp.federator.common.checksum.DestinationMetadata;        // NEW
-import uk.gov.dbt.ndtp.federator.common.telemetry.FederatorMetrics;
 import uk.gov.dbt.ndtp.federator.common.utils.GRPCUtils;
 import uk.gov.dbt.ndtp.federator.common.utils.PropertyUtil;
 import uk.gov.dbt.ndtp.federator.exceptions.FileAssemblyException;
@@ -53,10 +49,6 @@ public class FileChunkAssembler {
     private final Map<String, AssemblyState> assemblies = new HashMap<>();
     private final String destination;
     private final String producerName; // Producer / Org name shown in checksum report
-
-    /** Product name used for metrics when the destination file name does not carry one. */
-    @lombok.Setter
-    private String metricsProduct;
 
     /**
      * Creates an assembler that writes to the default temp directory resolved from
@@ -228,20 +220,12 @@ public class FileChunkAssembler {
 
         // Delegate storage (LOCAL, S3, AZURE, or GCP) based on configuration
         ReceivedFileStorage storage = ReceivedFileStorageFactory.get();
-        StoredFileResult storeResult;
-        try {
-            storeResult = storage.store(finalTarget, fileName, destination);
-        } catch (RuntimeException e) {
-            finishMetrics(state, FederatorMetrics.STATUS_ERROR);
-            assemblies.remove(key);
-            throw e;
-        }
+        StoredFileResult storeResult = storage.store(finalTarget, fileName, destination);
         storeResult.remoteUriOpt().ifPresent(uri -> log.info("Remote location: {}", uri));
 
         // If provider is S3/GCP and remote URI is absent, treat as failure: do NOT signal completion to caller
         if ((storage instanceof S3ReceivedFileStorage || storage instanceof GCPReceivedFileStorage)
                 && storeResult.remoteUriOpt().isEmpty()) {
-            finishMetrics(state, FederatorMetrics.STATUS_ERROR);
             assemblies.remove(key);
             Path failedPath = storeResult.localPath().toAbsolutePath();
             String providerName = storage instanceof S3ReceivedFileStorage ? "S3" : "GCP";
@@ -253,7 +237,6 @@ public class FileChunkAssembler {
             return null; // signal to GRPCFileClient that offset must NOT be advanced
         }
 
-        finishMetrics(state, FederatorMetrics.STATUS_SUCCESS);
         assemblies.remove(key);
         Path localStoredPath = storeResult.localPath();
         Path absolutePath = localStoredPath.toAbsolutePath();
@@ -303,24 +286,10 @@ public class FileChunkAssembler {
                     provider, fileName,
                     expectedChecksum, actualChecksum, ex,
                     orgName, schemaName, productName));
-            // ── LAW/Log Analytics single-line companion (see ChecksumValidationReporter) ──
-            log.error(ChecksumValidationReporter.fileSummary(
-                    fileName, seqId,
-                    chunk.getTotalChunks(), chunk.getFileSize(),
-                    provider, fileName,
-                    expectedChecksum, actualChecksum, ex,
-                    orgName, schemaName, productName));
             cleanupOnError(key, state);
             throw ex;
         } else {
             log.info(ChecksumValidationReporter.file(
-                    fileName, seqId,
-                    chunk.getTotalChunks(), chunk.getFileSize(),
-                    provider, fileName,
-                    expectedChecksum, actualChecksum, null,
-                    orgName, schemaName, productName));
-            // ── LAW/Log Analytics single-line companion (see ChecksumValidationReporter) ──
-            log.info(ChecksumValidationReporter.fileSummary(
                     fileName, seqId,
                     chunk.getTotalChunks(), chunk.getFileSize(),
                     provider, fileName,
@@ -371,7 +340,6 @@ public class FileChunkAssembler {
 
         Path staged = moveToStaging(state, fileName, seqId);
         assemblies.remove(key);
-        finishMetrics(state, FederatorMetrics.STATUS_SUCCESS);
         log.info("Staged file '{}' (seq {}) at {}", fileName, seqId, staged);
         return new FileVersionPlanner.CollectedFile(seqId, fileName, staged.toAbsolutePath().toString());
     }
@@ -396,8 +364,6 @@ public class FileChunkAssembler {
     @SneakyThrows
     private AssemblyState startAssembly(String fileName, long seqId, FileChunk firstChunk) {
         AssemblyState state = new AssemblyState(fileName, seqId);
-        state.metricAttrs = metricAttributes();
-        FederatorMetrics.fileLoadingStarted(state.metricAttrs);
         Path partsDir = baseTempDir.resolve(".parts");
         String safeName = sanitize(fileName);
         Path temp = partsDir.resolve(safeName + "." + seqId + ".part");
@@ -412,7 +378,6 @@ public class FileChunkAssembler {
 
     private void cleanupOnError(String key, AssemblyState state) {
         closeQuietly(state);
-        finishMetrics(state, FederatorMetrics.STATUS_ERROR);
         try {
             if (state.tempFile != null) {
                 deleteIfExists(state.tempFile);
@@ -432,36 +397,6 @@ public class FileChunkAssembler {
                 log.debug("Error closing stream for {} seq {}", state.fileName, state.sequenceId, e);
             }
         }
-    }
-
-    /** Marks files still mid-assembly as failed, so the loading gauge cannot leak when a stream aborts. */
-    public synchronized void abortInFlight() {
-        assemblies.values().forEach(s -> finishMetrics(s, FederatorMetrics.STATUS_ERROR));
-    }
-
-    /** Org/product attributes for this assembler's destination, same parsing as the checksum report. */
-    private Attributes metricAttributes() {
-        DestinationMetadata meta = DestinationMetadata.from(destination);
-        return FederatorMetrics.attributes(
-                meta.isPresent() ? meta.orgName : producerName, meta.isPresent() ? meta.productName : metricsProduct);
-    }
-
-    /** Ends the in-flight gauge and records the transfer outcome once per file, whichever path finishes it. */
-    private void finishMetrics(AssemblyState state, String status) {
-        if (state == null || state.metricsDone || state.metricAttrs == null) return;
-        state.metricsDone = true;
-        FederatorMetrics.fileLoadingEnded(state.metricAttrs);
-        long durationMs = (System.nanoTime() - state.startNanos) / 1_000_000L;
-        FederatorMetrics.fileTransferCompleted(state.metricAttrs, status, state.bytesWritten, durationMs);
-        // File name stays out of the metric labels (unbounded cardinality); it goes on the trace instead,
-        // as one event per file on the enclosing job span, so a transfer can be found by name.
-        Span.current().addEvent("file.transfer", Attributes.builder()
-                .put(AttributeKey.stringKey("file.name"), state.fileName)
-                .put(AttributeKey.longKey("file.sequence_id"), state.sequenceId)
-                .put(AttributeKey.stringKey("status"), status)
-                .put(AttributeKey.longKey("file.bytes"), state.bytesWritten)
-                .put(AttributeKey.longKey("duration_ms"), durationMs)
-                .build());
     }
 
     private String sanitize(String name) {
@@ -491,9 +426,6 @@ public class FileChunkAssembler {
         long expectedSize = -1;
         int expectedChunks = -1;
         long bytesWritten = 0;
-        final long startNanos = System.nanoTime();
-        Attributes metricAttrs;
-        boolean metricsDone;
 
         AssemblyState(String fileName, long sequenceId) {
             this.sequenceId = sequenceId;
