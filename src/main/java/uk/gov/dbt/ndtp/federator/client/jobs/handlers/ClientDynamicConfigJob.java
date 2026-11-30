@@ -370,6 +370,7 @@ public class ClientDynamicConfigJob implements Job {
     private ClientGRPCJobParams buildJobParams(
             final ProductDTO product, final ConnectionProperties conn, final String nodeId) {
         final ClientGRPCJobParams params = new ClientGRPCJobParams(product.getTopic(), conn, nodeId);
+        params.setProductName(product.getName());
         return applyCommonParams(params, product, conn);
     }
 
@@ -383,6 +384,7 @@ public class ClientDynamicConfigJob implements Job {
                 .build();
         final ClientFileExchangeGRPCJobParams params =
                 new ClientFileExchangeGRPCJobParams(fileExchangeProperties, product.getTopic(), conn, nodeId);
+        params.setProductName(product.getName());
         return applyCommonParams(params, product, conn);
     }
 

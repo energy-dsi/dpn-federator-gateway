@@ -92,7 +92,9 @@ class HeartbeatServiceTest {
 
         ILoggingEvent beat = firstWithEvent(appender.list, "component.heartbeat").orElseThrow();
         assertEquals("Heartbeat: federator-server is healthy", beat.getFormattedMessage());
-        assertEquals("federator-server", kv(beat, "component.name"));
+        // component.name is NOT asserted here: HeartbeatService no longer sets it itself -
+        // ComponentNameLogRecordProcessor unconditionally re-stamps every record regardless, so
+        // a call-site value here would never reach an exported record anyway.
         assertEquals("healthy", kv(beat, "component.status"));
         assertEquals("standalone", kv(beat, "scheduler_backend"));
         assertEquals(900L, kv(beat, "heartbeat.interval_seconds")); // numeric, not "900"

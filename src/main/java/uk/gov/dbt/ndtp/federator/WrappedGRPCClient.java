@@ -50,6 +50,10 @@ public class WrappedGRPCClient implements KafkaConsumable {
         this.client.close();
     }
 
+    public void setProductName(String productName) {
+        this.client.setProductName(productName);
+    }
+
     @Override
     public String getRedisPrefix() {
         return this.client.getRedisPrefix();

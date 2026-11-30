@@ -112,7 +112,7 @@ public class FederatorClient {
      */
     public static void main(final String[] args) {
          //TELEMETRY COMMENTED OUT - OTel SDK init and heartbeat disabled.
-         uk.gov.dbt.ndtp.federator.common.telemetry.OpenTelemetryConfig.initialize();
+         uk.gov.dbt.ndtp.federator.common.telemetry.OpenTelemetryConfig.initialize("federator-client");
          uk.gov.dbt.ndtp.federator.common.telemetry.HeartbeatService.start(
                "federator-client",
                 java.time.Duration.ofSeconds(Long.parseLong(

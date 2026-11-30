@@ -103,6 +103,9 @@ public class ClientGRPCJob implements Job {
                     request.getTopic());
         }
         try (WrappedGRPCClient grpcClient = clientFactory.apply(connectionProperties, prefix)) {
+            if (request.getProductName() != null) {
+                grpcClient.setProductName(request.getProductName());
+            }
             long offset = offsetProvider.applyAsLong(grpcClient.getRedisPrefix(), request.getTopic());
             grpcClient.processTopic(request.getTopic(), offset);
         } catch (Exception e) {

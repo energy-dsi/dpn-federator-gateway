@@ -96,7 +96,7 @@ public final class HeartbeatService {
     /** Start on a daemon scheduler. Emits immediately, then every interval. No-op if already running. */
     public synchronized void start() {
         if (isRunning()) {
-            logger.atWarn().addKeyValue("component.name", componentName).log("Heartbeat already running");
+            logger.atWarn().log("Heartbeat already running");
             return;
         }
         heartbeatCount = 0;
@@ -107,7 +107,6 @@ public final class HeartbeatService {
 
         logger.atInfo()
                 .addKeyValue("event.name", "heartbeat.started")
-                .addKeyValue("component.name", componentName)
                 .addKeyValue("heartbeat.interval_seconds", intervalSeconds)
                 .log("Heartbeat logger started");
     }
@@ -122,7 +121,6 @@ public final class HeartbeatService {
 
             LoggingEventBuilder event = logger.atInfo()
                     .addKeyValue("event.name", "component.heartbeat")
-                    .addKeyValue("component.name", componentName)
                     .addKeyValue("heartbeat.timestamp", now.format(HEARTBEAT_TS))
                     .addKeyValue("heartbeat.sequence", heartbeatCount)
                     .addKeyValue("component.uptime_seconds", uptime)
@@ -135,7 +133,6 @@ public final class HeartbeatService {
             event.log("Heartbeat: {} is {}", componentName, status);
         } catch (Exception e) {
             logger.atWarn()
-                    .addKeyValue("component.name", componentName)
                     .addKeyValue("error.type", e.getClass().getSimpleName())
                     .addKeyValue("error.message", e.getMessage())
                     .log("Heartbeat emit failed for {}"); // never let a beat kill the scheduler
@@ -158,7 +155,6 @@ public final class HeartbeatService {
         }
         logger.atInfo()
                 .addKeyValue("event.name", "heartbeat.stopped")
-                .addKeyValue("component.name", componentName)
                 .addKeyValue("heartbeat.total_count", heartbeatCount)
                 .log("Heartbeat logger stopped");
     }

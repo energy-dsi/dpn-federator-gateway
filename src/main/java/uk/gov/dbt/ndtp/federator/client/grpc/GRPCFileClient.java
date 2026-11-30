@@ -29,6 +29,10 @@ import uk.gov.dbt.ndtp.grpc.StreamWarning;
 @Slf4j
 public class GRPCFileClient extends GRPCAbstractClient {
 
+    /** Product name from the management node, used as the metrics product when the file name has none. */
+    @lombok.Setter
+    private String productName;
+
     /**
      * Creates a client using the provided {@link ConnectionProperties} and topic prefix.
      *
@@ -106,11 +110,14 @@ public class GRPCFileClient extends GRPCAbstractClient {
 
         FileStreamRequest request = buildFileStreamRequest(topic, offset, forceReset);
         FileChunkAssembler assembler = new FileChunkAssembler(destination, this.serverName);
+        assembler.setMetricsProduct(this.productName);
 
         try {
             processFileStream(topic, offset, destination, request, assembler);
         } catch (Exception e) {
             throw new FileAssemblyException("Unexpected error while processing file stream for topic " + topic, e);
+        } finally {
+            assembler.abortInFlight();
         }
     }
 
@@ -238,7 +245,14 @@ public class GRPCFileClient extends GRPCAbstractClient {
     private void handleWarningEvent(String topic, StreamWarning warning) {
         saveNextOffsetToRedis(topic, warning.getSkippedSequenceId());
         log.warn(ChecksumValidationReporter.fileSkipped(
-                warning.getSkippedSequenceId(), warning.getReason(), warning.getDetails()));
+                warning.getSkippedSequenceId(),
+                warning.getReason(),
+                warning.getDetails()));
+        // ── LAW/Log Analytics single-line companion (see ChecksumValidationReporter) ──
+        log.warn(ChecksumValidationReporter.fileSkippedSummary(
+                warning.getSkippedSequenceId(),
+                warning.getReason(),
+                warning.getDetails()));
         // Behaviour preserved from the per-file implementation: a warning records the skipped sequence id
         // so upstream retry logic does not loop forever.
     }

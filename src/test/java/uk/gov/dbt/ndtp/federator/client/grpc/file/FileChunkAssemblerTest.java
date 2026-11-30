@@ -20,6 +20,7 @@ import uk.gov.dbt.ndtp.federator.client.storage.ReceivedFileStorageFactory;
 import uk.gov.dbt.ndtp.federator.client.storage.StoredFileResult;
 import uk.gov.dbt.ndtp.federator.client.storage.impl.GCPReceivedFileStorage;
 import uk.gov.dbt.ndtp.federator.client.storage.impl.S3ReceivedFileStorage;
+import uk.gov.dbt.ndtp.federator.common.telemetry.FederatorMetrics;
 import uk.gov.dbt.ndtp.federator.common.utils.GRPCUtils;
 import uk.gov.dbt.ndtp.federator.exceptions.FileAssemblyException;
 import uk.gov.dbt.ndtp.grpc.FileChunk;
@@ -394,6 +395,85 @@ class FileChunkAssemblerTest {
             assertNull(result, "Should return null when S3 storage fails (no remote URI)");
         }
     }
+
+    // ---------------------------------------------------------------- transfer metric outcome
+
+    private static FileChunk emptyLastChunk(String fileName, long seq) {
+        return FileChunk.newBuilder()
+                .setFileName(fileName)
+                .setFileSequenceId(seq)
+                .setIsLastChunk(true)
+                .setFileSize(0)
+                .setTotalChunks(1)
+                .setFileChecksum(GRPCUtils.calculateSha256Checksum(new byte[0]))
+                .build();
+    }
+
+    private static void verifyTransferStatus(
+            MockedStatic<FederatorMetrics> metrics, String expected, String notExpected) {
+        metrics.verify(
+                () -> FederatorMetrics.fileTransferCompleted(
+                        Mockito.any(), Mockito.eq(expected), Mockito.anyLong(), Mockito.anyLong()),
+                Mockito.times(1));
+        metrics.verify(
+                () -> FederatorMetrics.fileTransferCompleted(
+                        Mockito.any(), Mockito.eq(notExpected), Mockito.anyLong(), Mockito.anyLong()),
+                Mockito.never());
+    }
+
+    @Test
+    void metrics_storageSucceeds_recordsSuccessOnce() {
+        FileChunkAssembler assembler = new FileChunkAssembler(tempDir);
+        try (MockedStatic<FederatorMetrics> metrics =
+                        Mockito.mockStatic(FederatorMetrics.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<ReceivedFileStorageFactory> factory =
+                        Mockito.mockStatic(ReceivedFileStorageFactory.class)) {
+            ReceivedFileStorage storage = mock(ReceivedFileStorage.class);
+            when(storage.store(any(), any(), any()))
+                    .thenReturn(new StoredFileResult(tempDir.resolve("ok.txt"), "s3://bucket/ok.txt"));
+            factory.when(ReceivedFileStorageFactory::get).thenReturn(storage);
+
+            assertNotNull(assembler.accept(emptyLastChunk("ok.txt", 20L)));
+
+            verifyTransferStatus(metrics, FederatorMetrics.STATUS_SUCCESS, FederatorMetrics.STATUS_ERROR);
+        }
+    }
+
+    @Test
+    void metrics_storageThrows_recordsErrorNotSuccess() {
+        FileChunkAssembler assembler = new FileChunkAssembler(tempDir);
+        try (MockedStatic<FederatorMetrics> metrics =
+                        Mockito.mockStatic(FederatorMetrics.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<ReceivedFileStorageFactory> factory =
+                        Mockito.mockStatic(ReceivedFileStorageFactory.class)) {
+            ReceivedFileStorage storage = mock(ReceivedFileStorage.class);
+            when(storage.store(any(), any(), any())).thenThrow(new IllegalStateException("storage down"));
+            factory.when(ReceivedFileStorageFactory::get).thenReturn(storage);
+
+            assertThrows(IllegalStateException.class, () -> assembler.accept(emptyLastChunk("boom.txt", 21L)));
+
+            verifyTransferStatus(metrics, FederatorMetrics.STATUS_ERROR, FederatorMetrics.STATUS_SUCCESS);
+        }
+    }
+
+    @Test
+    void metrics_remoteUploadReturnsNoUri_recordsErrorNotSuccess() {
+        FileChunkAssembler assembler = new FileChunkAssembler(tempDir);
+        try (MockedStatic<FederatorMetrics> metrics =
+                        Mockito.mockStatic(FederatorMetrics.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<ReceivedFileStorageFactory> factory =
+                        Mockito.mockStatic(ReceivedFileStorageFactory.class)) {
+            ReceivedFileStorage storage = mock(S3ReceivedFileStorage.class);
+            when(storage.store(any(), any(), any()))
+                    .thenReturn(new StoredFileResult(tempDir.resolve("nouri.txt"), null));
+            factory.when(ReceivedFileStorageFactory::get).thenReturn(storage);
+
+            assertNull(assembler.accept(emptyLastChunk("nouri.txt", 22L)));
+
+            verifyTransferStatus(metrics, FederatorMetrics.STATUS_ERROR, FederatorMetrics.STATUS_SUCCESS);
+        }
+    }
+
     @Test
     void checksumPass_logsStructuredReport() throws Exception {
         FileChunkAssembler assembler = new FileChunkAssembler(tempDir);

@@ -24,6 +24,18 @@ and is legally attributed to the Department for Business and Trade (UK) as the g
 
 <configuration>
 
+    <!-- "component" (the Kubernetes Deployment name, e.g. dpn-federator-client-2, truncated from
+         the pod's HOSTNAME env var) is rendered by ComponentConverter, which reads
+         OpenTelemetryConfig's plain static field - set as the
+         very first thing in main() - NOT a Logback LoggerContext property/%property{...}. That
+         was tried first and is silently broken for this exact appender chain: OTEL_MDC below (the
+         OTel Logback MDC instrumentation appender) rebuilds each event to inject trace_id/
+         span_id, and that rebuild drops the event's LoggerContextVO snapshot that %property{...}
+         depends on - so every line rendered "component=null" regardless of what was published to
+         the LoggerContext. See ComponentConverter's Javadoc for the full investigation. -->
+    <conversionRule conversionWord="component"
+                     converterClass="uk.gov.dbt.ndtp.federator.common.telemetry.ComponentConverter"/>
+
     <!-- Console appender: PLAIN TEXT pattern for human-readable stdout logs - reverted to the
          pre-OTel-telemetry format (matches src/test/resources/logback-test.xml), with trace_id/
          span_id appended so logs stay correlatable across federator-server/federator-client
@@ -34,7 +46,17 @@ and is legally attributed to the Department for Business and Trade (UK) as the g
          collector. -->
     <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
         <encoder>
-            <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} [trace_id=%X{trace_id:-}, span_id=%X{span_id:-}] - %msg%n</pattern>
+            <!-- [service.name=..., component.name=...] is deliberately the first thing on the
+                 line, ahead of the timestamp, for consistent LAW/kubectl scanning. service.name
+                 is the fixed literal, matching the dpn-data-pipeline Python services' own
+                 service.name field. component.name=%component is this pod's Kubernetes Deployment
+                 name (e.g. dpn-federator-client-2), read via
+                 ComponentConverter/OpenTelemetryConfig.getContainerName() (truncated from the
+                 HOSTNAME env var) - distinct from the OTLP "component.name" attribute
+                 ComponentNameLogRecordProcessor stamps (visible as log.component in OpenSearch),
+                 which stays the stable federator-client/federator-server value the Component
+                 Health State dashboard panel depends on. -->
+            <pattern>[service.name=dpn-federator-gateway, component.name=%component] %d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} [trace_id=%X{trace_id:-}, span_id=%X{span_id:-}] - %msg%n</pattern>
         </encoder>
     </appender>
 
@@ -63,7 +85,8 @@ and is legally attributed to the Department for Business and Trade (UK) as the g
         <captureLoggerContext>true</captureLoggerContext>
     </appender>
 
-    <logger name="uk.gov.dbt.ndtp.federator" level="DEBUG"/>
+    <!-- Level comes from the LOG_LEVEL env var (set from the Helm logLevel value); defaults to INFO. -->
+    <logger name="uk.gov.dbt.ndtp.federator" level="${LOG_LEVEL:-INFO}"/>
 
     <!-- Root fans out to exactly two independent destinations:
          - OTEL_MDC -> ASYNC_CONSOLE: plain-text to stdout, now WITH trace_id/span_id (via MDC).
