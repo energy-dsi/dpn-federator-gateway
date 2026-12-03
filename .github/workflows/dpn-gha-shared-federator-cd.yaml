@@ -1,0 +1,493 @@
+name: DPN CD - Shared Federator Gateway (N instances)
+
+# =============================================================================
+# Shared DPN - Federator Server + Client CD (AWS), instances 02..N
+#
+# GitHub Actions port of
+#   .pipelines/azure-pipelines/cd-pipelines/shared-dpn/shared-federator-cd.yaml
+#
+# Deploys the SHARED DPN federator server/client pairs into their own Helm
+# releases dpn-platform-02 .. dpn-platform-<N>. The primary release
+# (dpn-platform: Kafka, ZooKeeper, Kafka UI, Redis, primary federator
+# server/client) is NEVER touched - it is deployed by dpn-gha-federator-gateway-cd.yaml.
+#
+# totalDpnCount = how many DPNs in total, INCLUDING the primary:
+#   2 -> primary + 02             (deploys dpn-platform-02)
+#   3 -> primary + 02, 03         (deploys dpn-platform-02, dpn-platform-03)
+#
+# Every shared instance needs its own overlay, layered on top of the primary file:
+#   charts/dpn-platform/values/aws/<env>-<cluster>.yaml      (primary, base layer)
+#   charts/dpn-platform/values/aws/<env>-<cluster>-0N.yaml   (instance 0N overlay)
+# The workflow first checks ALL overlays 02..N exist, that each sets
+# federatorServer.name dpn-federator-server-<N> / federatorClient.name
+# dpn-federator-client-<N> (unpadded number, as in the ADO overlays), and that no
+# <PLACEHOLDER-...> is left - and exits before touching the cluster if not.
+#
+# Vault wiring check (every instance, before anything deploys):
+# .github/config/scripts/shared-dpn-wiring-check.sh inspects the rendered
+# release and fails unless federator server/client N use ONLY dpn-vault-https-0N
+# and Secret certificate-manager-0N-secrets, with the SAME client id and role id
+# as the live dpn-certificate-manager-0N (ConfigMap dpn-certificate-manager-0N-config).
+#
+# The chart templates only know about one instance, so each release is installed
+# from a copy of the chart holding just the federator server/client templates
+# (Deployments, Services, LB Service, common-config and config ConfigMaps).
+# Kafka, Redis, ZooKeeper, the SecretProviderClasses, the nginx ConfigMap and the
+# ServiceAccount are the primary's, shared by all instances (the overlay reuses
+# the primary ServiceAccount: serviceAccount.create=false).
+#
+# Prerequisites: primary dpn-gha-federator-gateway-cd deployed; for each
+# instance 0N the shared certificate-manager workflows have run
+# (dpn-vault-https-0N, certificate-manager-0N-secrets, dpn-certificate-manager-0N-config).
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Select Environment"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - test
+
+      cluster:
+        description: "Target DPN Cluster"
+        required: true
+        default: "dpn01"
+        type: choice
+        options:
+          - dpn01
+          - dpn02
+
+      cloud:
+        description: "Target Cloud Provider"
+        required: true
+        default: ""
+        type: choice
+        options:
+          - azure
+          - aws
+
+      totalDpnCount:
+        description: "Total DPNs INCLUDING the primary (e.g. 3 = primary + shared 02, 03). Minimum 2. Deploys shared federators 02..N only"
+        required: true
+        default: 2
+        type: number
+
+      imageTag:
+        description: "Federator image tag"
+        required: true
+        type: string
+
+      serverImageRepository:
+        description: "Federator server image path AFTER <<your specific value>>/ (e.g. 1.0.1/dpn-federator-server) — leave blank to use the environment's configured repository (dpn-federator-server)"
+        required: false
+        default: ""
+        type: string
+
+      clientImageRepository:
+        description: "Federator client image path AFTER <<your specific value>>/ (e.g. 1.0.1/dpn-federator-client) — leave blank to use the environment's configured repository (dpn-federator-client)"
+        required: false
+        default: ""
+        type: string
+
+env:
+  HUB_ROLE_ARN: <<your specific value>>
+  PARAMETERS_FILE: .github/config/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}.json
+  HELM_DIR: charts/dpn-platform
+  RELEASE_PREFIX: dpn-platform
+  VALUES_FILE: charts/dpn-platform/values/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}.yaml
+  VALUES_PREFIX: charts/dpn-platform/values/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}
+  WIRING_CHECK: .github/config/scripts/shared-dpn-wiring-check.sh
+  TOTAL_DPN: ${{ inputs.totalDpnCount }}
+  IMAGE_TAG: ${{ inputs.imageTag }}
+  SERVER_IMAGE_REPO: ${{ inputs.serverImageRepository }}
+  CLIENT_IMAGE_REPO: ${{ inputs.clientImageRepository }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: Helm Deploy - Shared Federators
+    runs-on: [self-hosted, vmss]
+    # Azure's GitHub Environments are named "<environment>-<cluster>" (no cloud
+    # prefix, e.g. "test-dpn01"); AWS/GCP environments keep the cloud prefix
+    # (e.g. "aws-test-dpn01", "gcp-test-dpn01").
+    environment: ${{ inputs.cloud == 'azure' && format('{0}-{1}', inputs.environment, inputs.cluster) || format('{0}-{1}-{2}', inputs.cloud, inputs.environment, inputs.cluster) }}
+    steps:
+      - name: Applied Parameters
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "environment=${{ inputs.environment }}"
+          echo "cluster=${{ inputs.cluster }}"
+          echo "cloud=${{ inputs.cloud }}"
+          echo "totalDpnCount=$TOTAL_DPN"
+          echo "imageTag=$IMAGE_TAG"
+          echo "serverImageRepository=$SERVER_IMAGE_REPO"
+          echo "clientImageRepository=$CLIENT_IMAGE_REPO"
+
+          if [ "$IMAGE_TAG" != "$(printf '%s' "$IMAGE_TAG" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+            echo "::error::Input 'imageTag' has leading/trailing whitespace: '$IMAGE_TAG'"
+            exit 1
+          fi
+          if [ "$SERVER_IMAGE_REPO" != "$(printf '%s' "$SERVER_IMAGE_REPO" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+            echo "::error::Input 'serverImageRepository' has leading/trailing whitespace: '$SERVER_IMAGE_REPO'"
+            exit 1
+          fi
+          if [ "$CLIENT_IMAGE_REPO" != "$(printf '%s' "$CLIENT_IMAGE_REPO" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+            echo "::error::Input 'clientImageRepository' has leading/trailing whitespace: '$CLIENT_IMAGE_REPO'"
+            exit 1
+          fi
+
+      - name: Validate Inputs
+        shell: bash
+        run: |
+          set -uo pipefail
+          TOTAL="$TOTAL_DPN"
+          if ! [[ "$TOTAL" =~ ^[0-9]+$ ]] || [ "$TOTAL" -lt 2 ]; then
+            echo "::error::totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL'."
+            echo "::error::Example: 3 = primary + shared 02, 03."
+            exit 1
+          fi
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Cloud Login
+        uses: ./.github/actions/cloud-login
+        with:
+          cloud: ${{ inputs.cloud }}
+          hub-role-arn: ${{ env.HUB_ROLE_ARN }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          aws-region: ${{ env.AWS_REGION }}
+          aws-account-id: ${{ env.AWS_ACCOUNT_ID }}
+          eks-cluster: ${{ env.EKS_CLUSTER }}
+
+      ###################################################################
+      # VALIDATE - values files for every shared instance
+      ###################################################################
+      - name: Check Shared DPN Values Files
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          if [ ! -f "$VALUES_FILE" ]; then
+            echo "::error::Primary values file not present: $VALUES_FILE - so exiting."
+            exit 1
+          fi
+          echo "Primary (base) values file : $VALUES_FILE"
+          echo "Shared instances requested : 02..$(printf '%02d' "$TOTAL_DPN") ($((TOTAL_DPN - 1)) instance(s))"
+
+          # name: under the given top-level section of a values file
+          section_name() { awk -v s="^$1:" '$0 ~ s {f=1; next} f && /^[^[:space:]#]/ {f=0} f && $1=="name:" {gsub(/"/,"",$2); print $2; exit}' "$2"; }
+
+          FAILED=0
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            F="$VALUES_PREFIX-$N.yaml"
+            if [ ! -f "$F" ]; then
+              echo "::error::Values file not present for shared DPN $N: $F"
+              FAILED=1
+              continue
+            fi
+            # A copied overlay with the wrong names would overwrite another instance.
+            SERVER=$(section_name federatorServer "$F")
+            CLIENT=$(section_name federatorClient "$F")
+            if [ "$SERVER" != "dpn-federator-server-$i" ] || [ "$CLIENT" != "dpn-federator-client-$i" ]; then
+              echo "::error::$F must set federatorServer.name dpn-federator-server-$i and federatorClient.name dpn-federator-client-$i (found '${SERVER}' / '${CLIENT}')."
+              FAILED=1
+              continue
+            fi
+            if grep -vE '^[[:space:]]*#' "$F" | grep -q 'PLACEHOLDER'; then
+              echo "::error::$F still contains <PLACEHOLDER-...> values:"
+              grep -vE '^[[:space:]]*#' "$F" | grep 'PLACEHOLDER' | sed 's/^/::error::  /'
+              FAILED=1
+              continue
+            fi
+            echo "  [OK] shared DPN $N -> $F ($SERVER / $CLIENT)"
+          done
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::Shared DPN values file(s) missing or incomplete - so exiting. Nothing was deployed."
+            exit 1
+          fi
+
+      ###################################################################
+      # TRUSTSTORE PASSWORD (azure only - on AWS the pods read it from the
+      # certificate-manager-secrets k8s Secret, see dpn-gha-federator-gateway-cd.yaml)
+      ###################################################################
+      - name: Fetch Secrets From Key Vault
+        if: ${{ inputs.cloud == 'azure' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VAULT_TRUSTSTORE_PASSWORD=$(az keyvault secret show \
+            --vault-name "$KEY_VAULT_NAME" \
+            --name TRUSTSTORE-PASSWORD \
+            --query value -o tsv)
+
+          echo "::add-mask::$VAULT_TRUSTSTORE_PASSWORD"
+          echo "VAULT_TRUSTSTORE_PASSWORD=$VAULT_TRUSTSTORE_PASSWORD" >> "$GITHUB_ENV"
+
+      ###################################################################
+      # PRE-FLIGHT + HELM LINT + DRY RUN + WIRING CHECK (every instance)
+      ###################################################################
+      - name: Pre-flight + Helm Dry Run + Wiring Check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=========================================="
+          echo " PRE-FLIGHT - SHARED RESOURCES (primary)"
+          echo "=========================================="
+          kubectl get secret tls-auth-secret -n "$NAMESPACE" >/dev/null 2>&1 \
+            || { echo "::error::tls-auth-secret not found in $NAMESPACE - run dpn-gha-tls-cd first."; exit 1; }
+          echo "  [OK] secret tls-auth-secret"
+          if ! helm status "$RELEASE_PREFIX" -n "$NAMESPACE" >/dev/null 2>&1; then
+            echo "::error::Primary release $RELEASE_PREFIX not found in $NAMESPACE."
+            echo "::error::Shared instances use the primary's Kafka/Redis/ZooKeeper - run dpn-gha-federator-gateway-cd first."
+            exit 1
+          fi
+          echo "  [OK] primary release $RELEASE_PREFIX"
+
+          # Copy of the chart holding only the federator server/client templates.
+          SHARED_CHART_DIR="$RUNNER_TEMP/dpn-platform-shared"
+          rm -rf "$SHARED_CHART_DIR"
+          cp -r "$HELM_DIR" "$SHARED_CHART_DIR"
+          find "$SHARED_CHART_DIR/templates" -maxdepth 1 -type f \
+            ! -name '_helpers.tpl' \
+            ! -name 'federator-server-deployment.yaml' \
+            ! -name 'federator-server-service.yaml' \
+            ! -name 'federator-server-lb-service.yaml' \
+            ! -name 'federator-client-deployment.yaml' \
+            ! -name 'federator-client-service.yaml' \
+            ! -name 'federator-common-config-server.yaml' \
+            ! -name 'federator-common-config-client.yaml' \
+            ! -name 'federator-server-config.yaml' \
+            ! -name 'federator-client-config.yaml' \
+            ! -name 'federator-client-connection-config.yaml' \
+            -delete
+          echo "SHARED_CHART_DIR=$SHARED_CHART_DIR" >> "$GITHUB_ENV"
+
+          TRUST_ARGS=()
+          if [ "${{ inputs.cloud }}" = "azure" ]; then
+            TRUST_ARGS+=(--set vaultConfig.truststorePassword="$VAULT_TRUSTSTORE_PASSWORD")
+          fi
+
+          REPO_ARGS=()
+          if [ -n "$SERVER_IMAGE_REPO" ]; then
+            REPO_ARGS+=(--set federatorServer.image.repository="${IMAGE_REGISTRY}/${SERVER_IMAGE_REPO}")
+          fi
+          if [ -n "$CLIENT_IMAGE_REPO" ]; then
+            REPO_ARGS+=(--set federatorClient.image.repository="${IMAGE_REGISTRY}/${CLIENT_IMAGE_REPO}")
+          fi
+
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            echo "=========================================="
+            echo " SHARED DPN $N - PRE-FLIGHT + DRY RUN ($RELEASE_PREFIX-$N)"
+            echo "=========================================="
+            kubectl get svc "dpn-vault-https-$N" -n "$NAMESPACE" >/dev/null 2>&1 \
+              || { echo "::error::Service dpn-vault-https-$N not found - run dpn-gha-shared-vault-https-cd first."; exit 1; }
+            echo "  [OK] Service dpn-vault-https-$N"
+            kubectl get secret "certificate-manager-$N-secrets" -n "$NAMESPACE" >/dev/null 2>&1 \
+              || { echo "::error::Secret certificate-manager-$N-secrets not found - run dpn-gha-shared-certificate-manager-cd first."; exit 1; }
+            echo "  [OK] Secret certificate-manager-$N-secrets"
+
+            helm lint "$SHARED_CHART_DIR" \
+              -f "$VALUES_FILE" \
+              -f "$VALUES_PREFIX-$N.yaml"
+            helm upgrade --install "$RELEASE_PREFIX-$N" "$SHARED_CHART_DIR" \
+              -n "$NAMESPACE" \
+              --set federatorServer.image.tag="$IMAGE_TAG" \
+              --set federatorClient.image.tag="$IMAGE_TAG" \
+              "${TRUST_ARGS[@]}" \
+              "${REPO_ARGS[@]}" \
+              -f "$VALUES_FILE" \
+              -f "$VALUES_PREFIX-$N.yaml" \
+              --set federatorServer.commonConfigName="dpn-federator-server-$i-common-config" \
+              --set federatorClient.commonConfigName="dpn-federator-client-$i-common-config" \
+              --set federatorServer.configName="dpn-federator-server-$i-config" \
+              --set federatorClient.configName="dpn-federator-client-$i-config" \
+              --set federatorClient.connectionConfigName="dpn-federator-client-$i-connection-config" \
+              --dry-run >/dev/null
+            echo "$RELEASE_PREFIX-$N: dry-run successful"
+
+            echo "------------------------------------------"
+            echo " VAULT WIRING CHECK - dpn-federator-server/client-$i -> dpn-vault-https-$N"
+            echo "------------------------------------------"
+            # dpn-certificate-manager-$N enrols the signing cert in dpn-vault-https-$N;
+            # this instance must use exactly the same Vault, client id and role id.
+            CM_CFG="dpn-certificate-manager-$N-config"
+            LIVE_CLIENT_ID=$(kubectl get cm "$CM_CFG" -n "$NAMESPACE" -o jsonpath='{.data.OAUTH2_CLIENT_ID}' 2>/dev/null || true)
+            LIVE_ROLE_ID=$(kubectl get cm "$CM_CFG" -n "$NAMESPACE" -o jsonpath='{.data.VAULT_APPROLE_ROLE_ID}' 2>/dev/null || true)
+            LIVE_VAULT_URI=$(kubectl get cm "$CM_CFG" -n "$NAMESPACE" -o jsonpath='{.data.VAULT_URI}' 2>/dev/null || true)
+            if [ -z "$LIVE_CLIENT_ID" ] || [ -z "$LIVE_ROLE_ID" ]; then
+              echo "::error::ConfigMap $CM_CFG not found or incomplete - run dpn-gha-shared-certificate-manager-cd first."
+              exit 1
+            fi
+            case "$LIVE_VAULT_URI" in
+              "https://dpn-vault-https-$N."*) echo "  [OK] dpn-certificate-manager-$N uses $LIVE_VAULT_URI" ;;
+              *) echo "::error::dpn-certificate-manager-$N itself points at $LIVE_VAULT_URI, not dpn-vault-https-$N - fix and redeploy it first."; exit 1 ;;
+            esac
+
+            # Dummy truststore password: the render is only inspected, never applied.
+            helm template "$RELEASE_PREFIX-$N" "$SHARED_CHART_DIR" \
+              -n "$NAMESPACE" \
+              --set vaultConfig.truststorePassword="not-used-for-wiring-check" \
+              -f "$VALUES_FILE" \
+              -f "$VALUES_PREFIX-$N.yaml" \
+              --set federatorServer.commonConfigName="dpn-federator-server-$i-common-config" \
+              --set federatorClient.commonConfigName="dpn-federator-client-$i-common-config" \
+              --set federatorServer.configName="dpn-federator-server-$i-config" \
+              --set federatorClient.configName="dpn-federator-client-$i-config" \
+              --set federatorClient.connectionConfigName="dpn-federator-client-$i-connection-config" \
+              > "$RUNNER_TEMP/rendered-federator-$N.yaml"
+            bash "$WIRING_CHECK" \
+              --rendered "$RUNNER_TEMP/rendered-federator-$N.yaml" \
+              --instance "$N" \
+              --label "dpn-federator-server/client-$i" \
+              --expect-client-id "$LIVE_CLIENT_ID" \
+              --expect-role-id "$LIVE_ROLE_ID"
+          done
+
+      ###################################################################
+      # HELM DEPLOY - one release per shared instance
+      ###################################################################
+      - name: Helm Deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # NOTE: no --wait/--timeout on helm. Long-lived watches against the
+          # cluster API from this runner are unreliable (see
+          # dpn-gha-certificate-manager-cd.yaml), so fire the upgrade without
+          # waiting, then poll rollout status with short per-attempt timeouts.
+          wait_rollout() {
+            local deploy="$1" ok=false attempt
+            for attempt in 1 2 3 4 5; do
+              if kubectl rollout status "deployment/$deploy" -n "$NAMESPACE" --timeout=60s; then
+                ok=true
+                break
+              fi
+              echo "Rollout status attempt $attempt/5 for $deploy did not complete within 60s - retrying..."
+              sleep 10
+            done
+            if [ "$ok" != "true" ]; then
+              echo "::error::Deployment $deploy did not report ready after 5 attempts."
+              kubectl describe pods -n "$NAMESPACE" -l app="$deploy" || true
+              kubectl get events -n "$NAMESPACE" --sort-by='.lastTimestamp' | tail -n 50 || true
+              return 1
+            fi
+          }
+
+          TRUST_ARGS=()
+          if [ "${{ inputs.cloud }}" = "azure" ]; then
+            TRUST_ARGS+=(--set vaultConfig.truststorePassword="$VAULT_TRUSTSTORE_PASSWORD")
+          fi
+
+          REPO_ARGS=()
+          if [ -n "$SERVER_IMAGE_REPO" ]; then
+            REPO_ARGS+=(--set federatorServer.image.repository="${IMAGE_REGISTRY}/${SERVER_IMAGE_REPO}")
+          fi
+          if [ -n "$CLIENT_IMAGE_REPO" ]; then
+            REPO_ARGS+=(--set federatorClient.image.repository="${IMAGE_REGISTRY}/${CLIENT_IMAGE_REPO}")
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/deployed-digest"
+
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            RELEASE="$RELEASE_PREFIX-$N"
+            SERVER_NAME="dpn-federator-server-$i"
+            CLIENT_NAME="dpn-federator-client-$i"
+
+            echo "=========================================="
+            echo " HELM DEPLOY - SHARED DPN $N ($RELEASE)"
+            echo " Server / Client : $SERVER_NAME / $CLIENT_NAME"
+            echo " Values          : $VALUES_FILE + $VALUES_PREFIX-$N.yaml"
+            echo "=========================================="
+            if ! helm upgrade --install "$RELEASE" "$SHARED_CHART_DIR" \
+              -n "$NAMESPACE" \
+              --set federatorServer.image.tag="$IMAGE_TAG" \
+              --set federatorClient.image.tag="$IMAGE_TAG" \
+              "${TRUST_ARGS[@]}" \
+              "${REPO_ARGS[@]}" \
+              -f "$VALUES_FILE" \
+              -f "$VALUES_PREFIX-$N.yaml" \
+              --set federatorServer.commonConfigName="${SERVER_NAME}-common-config" \
+              --set federatorClient.commonConfigName="${CLIENT_NAME}-common-config" \
+              --set federatorServer.configName="${SERVER_NAME}-config" \
+              --set federatorClient.configName="${CLIENT_NAME}-config" \
+              --set federatorClient.connectionConfigName="${CLIENT_NAME}-connection-config"; then
+              echo "::error::helm upgrade --install $RELEASE failed."
+              helm status "$RELEASE" -n "$NAMESPACE" || true
+              exit 1
+            fi
+
+            echo "------------------------------------------"
+            echo " POST-DEPLOY VERIFICATION - SHARED DPN $N"
+            echo "------------------------------------------"
+            wait_rollout "$SERVER_NAME"
+            wait_rollout "$CLIENT_NAME"
+            helm status "$RELEASE" -n "$NAMESPACE" | head -n 6
+
+            SERVER_DIGEST=$(kubectl get pods -n "$NAMESPACE" -l "app=${SERVER_NAME}" \
+              -o jsonpath='{.items[0].status.containerStatuses[0].imageID}')
+            CLIENT_DIGEST=$(kubectl get pods -n "$NAMESPACE" -l "app=${CLIENT_NAME}" \
+              -o jsonpath='{.items[0].status.containerStatuses[0].imageID}')
+            if [ -z "$SERVER_DIGEST" ] || [ -z "$CLIENT_DIGEST" ]; then
+              echo "::error::Could not resolve deployed image digests for shared DPN $N from pod status"
+              exit 1
+            fi
+
+            for c in server client; do
+              if [ "$c" = server ]; then D="$SERVER_DIGEST"; else D="$CLIENT_DIGEST"; fi
+              {
+                echo "$D"
+                echo "component=federator-$c"
+                echo "instance=$N"
+                echo "release=$RELEASE"
+                echo "environment=${{ inputs.environment }}"
+                echo "dpncluster=${{ inputs.cluster }}"
+                echo "imageTag=$IMAGE_TAG"
+              } > "$GITHUB_WORKSPACE/deployed-digest/federator-$c-$N-digest.txt"
+            done
+
+            echo "SHARED DPN $N DEPLOYMENT COMPLETE"
+          done
+
+          echo "Checking Pods..."
+          kubectl get pods -n "$NAMESPACE"
+
+      - name: Publish Deployed Image Digests
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployed-image-digest
+          path: deployed-digest/

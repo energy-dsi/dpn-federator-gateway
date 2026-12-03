@@ -1,0 +1,214 @@
+name: DPN Rollback - Shared Federator Gateway (N instances)
+
+# =============================================================================
+# Shared DPN - Federator Server + Client Rollback (AWS), instances 02..N
+#
+# GitHub Actions port of
+#   .pipelines/azure-pipelines/cd-pipelines/shared-dpn/shared-federator-rollback.yaml
+#
+# Helm-rolls back dpn-platform-02 .. dpn-platform-<N>. The primary release
+# (dpn-platform) is NEVER touched - use dpn-gha-federator-gateway-rollback.yaml.
+#
+# totalDpnCount = how many DPNs in total, INCLUDING the primary:
+#   3 -> rolls back shared instances 02 and 03
+#
+# revisions: leave empty to roll EVERY instance back to its previous stable
+# revision, or pin some instances, e.g. "02=5,03=7" (instances not listed use
+# their previous stable revision). Only deployed/superseded revisions are
+# allowed. All target revisions are validated (and dry-run) before any
+# rollback runs.
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Select Environment"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - test
+
+      cluster:
+        description: "Target DPN Cluster"
+        required: true
+        default: "dpn01"
+        type: choice
+        options:
+          - dpn01
+          - dpn02
+
+      cloud:
+        description: "Target Cloud Provider"
+        required: true
+        default: ""
+        type: choice
+        options:
+          - azure
+          - aws
+          - gcp
+
+      totalDpnCount:
+        description: "Total DPNs INCLUDING the primary (e.g. 3 = primary + shared 02, 03). Minimum 2. Rolls back shared federators 02..N only"
+        required: true
+        default: 2
+        type: number
+
+      revisions:
+        description: "Optional target revisions per instance, e.g. 02=5,03=7 (blank / unlisted = previous stable revision)"
+        required: false
+        default: ""
+        type: string
+
+      confirm:
+        description: 'Type "dpn-platform-shared" to confirm'
+        required: true
+        type: string
+
+env:
+  HUB_ROLE_ARN: <<your specific value>>
+  PARAMETERS_FILE: .github/config/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}.json
+  RELEASE_PREFIX: dpn-platform
+  TOTAL_DPN: ${{ inputs.totalDpnCount }}
+  REVISIONS: ${{ inputs.revisions }}
+  CONFIRM: ${{ inputs.confirm }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  rollback:
+    name: Helm Rollback - Shared Federators
+    runs-on: [self-hosted, vmss]
+    environment: ${{ inputs.cloud }}-${{ inputs.environment }}-${{ inputs.cluster }}
+    steps:
+      - name: Validate Confirmation
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$CONFIRM" != "dpn-platform-shared" ]]; then
+            echo "ERROR: confirmation text '$CONFIRM' does not match 'dpn-platform-shared'."
+            exit 1
+          fi
+
+      - name: Validate Inputs
+        shell: bash
+        run: |
+          set -uo pipefail
+          TOTAL="$TOTAL_DPN"
+          if ! [[ "$TOTAL" =~ ^[0-9]+$ ]] || [ "$TOTAL" -lt 2 ]; then
+            echo "::error::totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL'."
+            echo "::error::Example: 3 = primary + shared 02, 03."
+            exit 1
+          fi
+          REVS="$(echo "$REVISIONS" | tr -d '[:space:]')"
+          if [ -n "$REVS" ] && ! printf '%s' "$REVS" | grep -qE '^[0-9]{2,}=[0-9]+(,[0-9]{2,}=[0-9]+)*$'; then
+            echo "::error::revisions must look like 02=5,03=7 - got '$REVISIONS'."
+            exit 1
+          fi
+          echo "Guard passed: releases $RELEASE_PREFIX-02..$(printf '%02d' "$TOTAL")."
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Cloud Login
+        uses: ./.github/actions/cloud-login
+        with:
+          cloud: ${{ inputs.cloud }}
+          hub-role-arn: ${{ env.HUB_ROLE_ARN }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          aws-region: ${{ env.AWS_REGION }}
+          aws-account-id: ${{ env.AWS_ACCOUNT_ID }}
+          eks-cluster: ${{ env.EKS_CLUSTER }}
+
+      - name: Show Last 5 Revisions per Instance
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MISSING=0
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            RELEASE="$RELEASE_PREFIX-$(printf '%02d' "$i")"
+            if ! helm status "$RELEASE" -n "$NAMESPACE" >/dev/null 2>&1; then
+              echo "::error::$RELEASE is not installed in $NAMESPACE - nothing to roll back."
+              MISSING=1
+              continue
+            fi
+            echo "$RELEASE:"
+            helm history "$RELEASE" -n "$NAMESPACE" -o json | jq -r '
+              .[-5:][] |
+              "  Revision: \(.revision) | Status: \(.status) | Updated: \(.updated)"
+            '
+          done
+          [ "$MISSING" -eq 0 ] || exit 1
+
+      - name: Execute Safe Rollback per Instance
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REVS="$(echo "$REVISIONS" | tr -d '[:space:]')"
+
+          # Pass 1 - resolve + validate every target revision; nothing is rolled back
+          # unless all of them are valid.
+          declare -A TARGET
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            RELEASE="$RELEASE_PREFIX-$N"
+            REV=$(printf '%s' "$REVS" | tr ',' '\n' | sed -n "s/^$N=//p" | head -1)
+            HISTORY=$(helm history "$RELEASE" -n "$NAMESPACE" -o json)
+            if [ -z "$REV" ]; then
+              REV=$(echo "$HISTORY" | jq -r '
+                map(select(.status=="deployed" or .status=="superseded")) | .[-2].revision // empty
+              ')
+              if [ -z "$REV" ]; then
+                echo "::error::$RELEASE has no previous stable revision to roll back to."
+                exit 1
+              fi
+              echo "$RELEASE: no revision given, previous stable = $REV"
+            fi
+            STATUS=$(echo "$HISTORY" | jq -r ".[] | select(.revision == ($REV|tonumber)) | .status")
+            if [[ "$STATUS" != "deployed" && "$STATUS" != "superseded" ]]; then
+              echo "::error::Rollback blocked: $RELEASE revision $REV has status '${STATUS:-not found}'."
+              exit 1
+            fi
+            echo "$RELEASE -> revision $REV ($STATUS)"
+            TARGET[$N]=$REV
+            helm rollback "$RELEASE" "$REV" -n "$NAMESPACE" --dry-run >/dev/null
+          done
+
+          # Pass 2 - roll back instance by instance
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            RELEASE="$RELEASE_PREFIX-$N"
+            echo "================================================="
+            echo " ROLLING BACK $RELEASE TO REVISION ${TARGET[$N]}"
+            echo "================================================="
+            helm rollback "$RELEASE" "${TARGET[$N]}" \
+              -n "$NAMESPACE" \
+              --wait \
+              --timeout 10m
+            kubectl rollout status "deployment/dpn-federator-server-$i" -n "$NAMESPACE" --timeout=300s
+            kubectl rollout status "deployment/dpn-federator-client-$i" -n "$NAMESPACE" --timeout=300s
+            helm history "$RELEASE" -n "$NAMESPACE" | tail -n 3
+          done
